@@ -77,6 +77,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
+        # Install into the runner's tool cache: the self-hosted SERVER2025
+        # runner can't write to C:\Program Files\dotnet.
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
         with:
           dotnet-version: '8.0.x'
 
@@ -108,7 +112,14 @@ jobs:
           path: dist
 
       - name: Install the Azure Artifact Signing client
-        run: dotnet tool install --global sign --version "$env:SIGN_TOOL_VERSION"
+        shell: pwsh
+        run: |
+          # A tool path of the runner's own, on PATH for the later steps (works on
+          # hosted and self-hosted runners alike).
+          $tools = Join-Path $env:RUNNER_TEMP 'dotnet-tools'
+          dotnet tool install sign --tool-path $tools --version "$env:SIGN_TOOL_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Installing the sign tool failed' }
+          $tools | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Sign in to Azure with OIDC (no stored password)
         uses: azure/login@v2
