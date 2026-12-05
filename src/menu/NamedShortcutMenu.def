@@ -1,0 +1,4 @@
+LIBRARY NamedShortcutMenu
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
