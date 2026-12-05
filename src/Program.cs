@@ -218,7 +218,8 @@ namespace NamedShortcut
 
     internal static class MenuRegistration
     {
-        // Per-user, no admin needed. "*" = every file type; "Directory" = folders.
+        // Classic menu (Windows 10, and Windows 11's "Show more options"): per-user
+        // registry verbs, no admin needed. "*" = every file type; "Directory" = folders.
         private static readonly string[] Keys =
         {
             @"Software\Classes\*\shell\NamedDesktopShortcut",
@@ -226,7 +227,29 @@ namespace NamedShortcut
         };
         public const string MenuText = "Create desktop shortcut";
 
-        public static bool IsInstalled
+        // Windows 11 main menu: a signed sparse package (NamedShortcut.msix) that
+        // registers NamedShortcutMenu.dll, with this folder as its external location.
+        public const string PackageName = "TechSavageWorks.NamedShortcut";
+        private static string AppDir => Path.GetDirectoryName(Application.ExecutablePath);
+        private static string MsixPath => Path.Combine(AppDir, "NamedShortcut.msix");
+        private static string DllPath => Path.Combine(AppDir, "NamedShortcutMenu.dll");
+
+        public static bool IsWindows11
+        {
+            get
+            {
+                try
+                {
+                    using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                        return int.TryParse(k?.GetValue("CurrentBuildNumber") as string, out var b) && b >= 22000;
+                }
+                catch { return false; }
+            }
+        }
+
+        public static bool CanUseMainMenu => IsWindows11 && File.Exists(MsixPath) && File.Exists(DllPath);
+
+        public static bool ClassicInstalled
         {
             get
             {
@@ -235,7 +258,56 @@ namespace NamedShortcut
             }
         }
 
-        public static void Install()
+        public static bool PackageInstalled
+        {
+            get
+            {
+                try
+                {
+                    using (var k = Registry.CurrentUser.OpenSubKey(
+                        @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"))
+                        return k != null && k.GetSubKeyNames().Any(n => n.StartsWith(PackageName + "_", StringComparison.OrdinalIgnoreCase));
+                }
+                catch { return false; }
+            }
+        }
+
+        public static bool IsInstalled => ClassicInstalled || PackageInstalled;
+
+        /// <summary>Adds the menu entry. Returns a short description of what was done.</summary>
+        public static string Install()
+        {
+            if (CanUseMainMenu)
+            {
+                string error = null;
+                try { RunPowerShell($"Add-AppxPackage -Path {Ps(MsixPath)} -ExternalLocation {Ps(AppDir)} -ForceUpdateFromAnyVersion"); }
+                catch (Exception ex) { error = ex.Message; }
+
+                if (error == null && PackageInstalled)
+                {
+                    // The packaged entry also shows under "Show more options", so drop the classic one.
+                    RemoveClassic();
+                    return "Added to the main right-click menu.";
+                }
+                InstallClassic();
+                return "Couldn't add it to Windows 11's main menu, so it was added under \"Show more options\" instead." +
+                       (error != null ? "\n\nWindows said: " + error : "");
+            }
+
+            InstallClassic();
+            return IsWindows11
+                ? "Added under \"Show more options\". NamedShortcut.msix and NamedShortcutMenu.dll must be beside this program for the main menu."
+                : "Added to the right-click menu.";
+        }
+
+        public static void Uninstall()
+        {
+            RemoveClassic();
+            if (PackageInstalled)
+                RunPowerShell($"Get-AppxPackage -Name {Ps(PackageName)} | Remove-AppxPackage");
+        }
+
+        private static void InstallClassic()
         {
             string exe = Application.ExecutablePath;
             foreach (var key in Keys)
@@ -253,9 +325,35 @@ namespace NamedShortcut
             Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\SystemFileAssociations\.exe\shell\NamedDesktopShortcut", false);
         }
 
-        public static void Uninstall()
+        private static void RemoveClassic()
         {
             foreach (var key in Keys) Registry.CurrentUser.DeleteSubKeyTree(key, false);
+        }
+
+        /// <summary>PowerShell single-quoted string literal.</summary>
+        private static string Ps(string s) => "'" + s.Replace("'", "''") + "'";
+
+        private static void RunPowerShell(string command)
+        {
+            string script = "$ErrorActionPreference='Stop'; try { " + command + " } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }";
+            var psi = new ProcessStartInfo(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
+                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(script)))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+            };
+            using (var p = Process.Start(psi))
+            {
+                var errTask = p.StandardError.ReadToEndAsync();
+                p.StandardOutput.ReadToEnd();
+                if (!p.WaitForExit(120000)) { try { p.Kill(); } catch { } throw new TimeoutException("Windows took too long to register the package."); }
+                string err = errTask.Result.Trim();
+                if (p.ExitCode != 0) throw new InvalidOperationException(err.Length > 0 ? err : "PowerShell exit code " + p.ExitCode);
+            }
         }
     }
 
@@ -282,8 +380,8 @@ namespace NamedShortcut
                        "desktop icon: a copy of their Start menu shortcut if they have one, otherwise one named after the app " +
                        "(\"Edge Icon-Only Favorites\", not \"EdgeIconOnlyFavorites.exe - Shortcut\"). Other files and folders " +
                        "get a shortcut with just their name.\n\n" +
-                       "On Windows 11 it's under \"Show more options\" (or Shift+right-click).\n" +
-                       "Keep this program where it is: the menu runs it from here."
+                       "On Windows 11 it goes in the main right-click menu.\n" +
+                       "Keep this folder where it is: the menu runs the program from here."
             };
             _status = new Label { Location = new Point(14, 150), Size = new Size(440, 30), ForeColor = SystemColors.GrayText };
             _install = new Button { Text = "Add to right-click menu", Location = new Point(14, 190), Size = new Size(190, 32) };
@@ -292,21 +390,33 @@ namespace NamedShortcut
             CancelButton = close;
             Controls.AddRange(new Control[] { info, _status, _install, _remove, close });
 
-            _install.Click += (s, e) => { Run(MenuRegistration.Install); };
-            _remove.Click += (s, e) => { Run(MenuRegistration.Uninstall); };
+            _install.Click += (s, e) => Run(() => MenuRegistration.Install());
+            _remove.Click += (s, e) => Run(() => { MenuRegistration.Uninstall(); return null; });
             Load += (s, e) => UpdateStatus();
         }
 
-        private void Run(Action a)
+        private void Run(Func<string> action)
         {
-            try { a(); } catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            _install.Enabled = _remove.Enabled = false;
+            UseWaitCursor = true;
+            _status.Text = "Working...";
+            Application.DoEvents();
+            string message = null;
+            try { message = action(); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            finally { UseWaitCursor = false; _install.Enabled = true; }
             UpdateStatus();
+            if (message != null && message.Contains("\n"))
+                MessageBox.Show(this, message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            else if (message != null) _status.Text = message;
         }
 
         private void UpdateStatus()
         {
             bool on = MenuRegistration.IsInstalled;
-            _status.Text = on ? "Installed. Right-click any .exe to use it." : "Not in the right-click menu yet.";
+            _status.Text = MenuRegistration.PackageInstalled ? "In the main right-click menu. Right-click any file or folder."
+                         : on ? "In the right-click menu" + (MenuRegistration.IsWindows11 ? " (under \"Show more options\")." : ".")
+                         : "Not in the right-click menu yet.";
             _remove.Enabled = on;
         }
     }

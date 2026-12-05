@@ -1,6 +1,9 @@
 name: Release
 
-# Builds NamedShortcut.exe, signs it with Azure Artifact Signing, and publishes it.
+# Builds NamedShortcut.exe and the Windows 11 menu handler NamedShortcutMenu.dll,
+# signs both, packs and signs the sparse package NamedShortcut.msix (which puts
+# "Create desktop shortcut" in Windows 11's main right-click menu), and publishes
+# NamedShortcut_Windows_x64_Portable.zip with all of them.
 # To publish: Actions -> Release -> Run workflow, enter a version (e.g. 1.0.0).
 # The run builds, signs, creates tag v<version> and publishes the release.
 # Leave the version empty to build and sign only (the signed exe is kept as a
@@ -30,6 +33,29 @@ env:
   EXE: NamedShortcut.exe
 
 jobs:
+  menu-dll:
+    # The menu handler is plain Win32 C++; MinGW-w64 builds it on Linux so the
+    # Windows job needs no Visual Studio.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build NamedShortcutMenu.dll
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-mingw-w64-x86-64 >/dev/null
+          mkdir -p out
+          sh src/menu/build.sh "$PWD/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: menu-dll
+          path: out/NamedShortcutMenu.dll
+          if-no-files-found: error
+
   route:
     # Shared routing: idle SERVER2025 runners first, GitHub-hosted otherwise.
     uses: TechSavageWorks/.github/.github/workflows/pick-runners.yml@main
@@ -38,7 +64,7 @@ jobs:
       use-server: ${{ vars.USE_SERVER2025 }}
     secrets: inherit
   release:
-    needs: route
+    needs: [route, menu-dll]
     runs-on: ${{ fromJSON(needs.route.outputs.runners).release }}
     timeout-minutes: 20
     # The Entra federated credential matches this environment's OIDC subject.
@@ -76,6 +102,11 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "src/bin/Release/net48/$env:EXE" dist/
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: menu-dll
+          path: dist
+
       - name: Install the Azure Artifact Signing client
         run: dotnet tool install --global sign --version "$env:SIGN_TOOL_VERSION"
 
@@ -86,18 +117,75 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign
+      - name: Sign the program and the menu handler
         shell: pwsh
         run: |
-          sign code trusted-signing "dist/$env:EXE" `
+          foreach ($f in @("dist/$env:EXE", "dist/NamedShortcutMenu.dll")) {
+            sign code trusted-signing $f `
+              --trusted-signing-endpoint $env:SIGN_ENDPOINT `
+              --trusted-signing-account $env:SIGN_ACCOUNT `
+              --trusted-signing-certificate-profile $env:SIGN_PROFILE
+            if ($LASTEXITCODE -ne 0) { throw "sign failed: $f" }
+            $sig = Get-AuthenticodeSignature $f
+            "Signature of ${f}: $($sig.Status) - $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "The signature of $f is not valid: $($sig.StatusMessage)" }
+          }
+
+      - name: Pack and sign NamedShortcut.msix
+        shell: pwsh
+        run: |
+          # The package publisher must equal the signing certificate's subject exactly.
+          $publisher = (Get-AuthenticodeSignature "dist/$env:EXE").SignerCertificate.Subject
+          $version = '${{ steps.ver.outputs.version }}.0'
+          "Package publisher: $publisher  version: $version"
+
+          $pkg = Join-Path $env:RUNNER_TEMP 'msix-pkg'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item -Recurse src/msix/Assets $pkg
+          $xml = Get-Content src/msix/AppxManifest.xml -Raw
+          $xml = $xml.Replace('__PUBLISHER__', [Security.SecurityElement]::Escape($publisher)).Replace('__VERSION__', $version)
+          [IO.File]::WriteAllText((Join-Path $pkg 'AppxManifest.xml'), $xml, (New-Object Text.UTF8Encoding $false))
+
+          # makeappx: from an installed Windows SDK, else from Microsoft's SDK build-tools package.
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $makeappx) {
+            $tools = Join-Path $env:RUNNER_TEMP 'sdk-buildtools'
+            $ver = (Invoke-RestMethod 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/index.json').versions |
+              Where-Object { $_ -notmatch '-' } | Select-Object -Last 1
+            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/$ver/microsoft.windows.sdk.buildtools.$ver.nupkg" -OutFile "$tools.zip"
+            Expand-Archive "$tools.zip" $tools -Force
+            $makeappx = Get-ChildItem $tools -Recurse -Filter makeappx.exe | Where-Object FullName -match '\\x64\\' |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $makeappx) { throw 'makeappx.exe not found' }
+          "makeappx: $makeappx"
+
+          & $makeappx pack /d $pkg /p dist/NamedShortcut.msix /nv /o
+          if ($LASTEXITCODE -ne 0) { throw 'makeappx failed' }
+
+          sign code trusted-signing dist/NamedShortcut.msix `
             --trusted-signing-endpoint $env:SIGN_ENDPOINT `
             --trusted-signing-account $env:SIGN_ACCOUNT `
             --trusted-signing-certificate-profile $env:SIGN_PROFILE
-          if ($LASTEXITCODE -ne 0) { throw "sign failed" }
-          $sig = Get-AuthenticodeSignature "dist/$env:EXE"
-          "Signature: $($sig.Status) - $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') { throw "The signature is not valid: $($sig.StatusMessage)" }
-          (Get-FileHash "dist/$env:EXE" -Algorithm SHA256).Hash.ToLower() + "  $env:EXE" | Out-File dist/SHA256SUMS -Encoding ascii
+          if ($LASTEXITCODE -ne 0) { throw 'sign failed: NamedShortcut.msix' }
+          $sig = Get-AuthenticodeSignature dist/NamedShortcut.msix
+          "Signature of NamedShortcut.msix: $($sig.Status) - $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "The signature of NamedShortcut.msix is not valid: $($sig.StatusMessage)" }
+
+      - name: Package the portable zip and checksums
+        shell: pwsh
+        run: |
+          $zipDir = Join-Path $env:RUNNER_TEMP 'NamedShortcut'
+          New-Item -ItemType Directory -Force $zipDir | Out-Null
+          Copy-Item "dist/$env:EXE", dist/NamedShortcutMenu.dll, dist/NamedShortcut.msix $zipDir
+          Copy-Item -Recurse src/msix/Assets $zipDir
+          Compress-Archive -Path "$zipDir/*" -DestinationPath dist/NamedShortcut_Windows_x64_Portable.zip -Force
+          $lines = foreach ($f in @($env:EXE, 'NamedShortcutMenu.dll', 'NamedShortcut.msix', 'NamedShortcut_Windows_x64_Portable.zip')) {
+            (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower() + "  $f"
+          }
+          $lines | Out-File dist/SHA256SUMS -Encoding ascii
+          Get-Content dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
@@ -114,4 +202,4 @@ jobs:
           gh release view $env:TAG 2>$null
           if ($LASTEXITCODE -eq 0) { throw "Release $env:TAG already exists; it is never replaced." }
           $global:LASTEXITCODE = 0
-          gh release create $env:TAG "dist/$env:EXE" dist/SHA256SUMS --target '${{ github.sha }}' --title "Named Shortcut $env:TAG" --generate-notes
+          gh release create $env:TAG dist/NamedShortcut_Windows_x64_Portable.zip "dist/$env:EXE" dist/NamedShortcutMenu.dll dist/NamedShortcut.msix dist/SHA256SUMS --target '${{ github.sha }}' --title "Named Shortcut $env:TAG" --generate-notes
