@@ -82,7 +82,10 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
         with:
-          dotnet-version: '8.0.x'
+          # 8 builds the app; 10 runs the Artifact Signing plug-in for signtool.
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Work out the version
         id: ver
@@ -157,29 +160,42 @@ jobs:
           $xml = $xml.Replace('__PUBLISHER__', [Security.SecurityElement]::Escape($publisher)).Replace('__VERSION__', $version)
           [IO.File]::WriteAllText((Join-Path $pkg 'AppxManifest.xml'), $xml, (New-Object Text.UTF8Encoding $false))
 
-          # makeappx: from an installed Windows SDK, else from Microsoft's SDK build-tools package.
-          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
-            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $makeappx) {
-            $tools = Join-Path $env:RUNNER_TEMP 'sdk-buildtools'
-            $ver = (Invoke-RestMethod 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/index.json').versions |
+          # makeappx and signtool from Microsoft's SDK build-tools package, and the
+          # Artifact Signing plug-in for signtool (the sign tool's own msix support
+          # fails to unpack the package).
+          function Get-NuGetPackage($id) {
+            $ver = (Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/$id/index.json").versions |
               Where-Object { $_ -notmatch '-' } | Select-Object -Last 1
-            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/$ver/microsoft.windows.sdk.buildtools.$ver.nupkg" -OutFile "$tools.zip"
-            Expand-Archive "$tools.zip" $tools -Force
-            $makeappx = Get-ChildItem $tools -Recurse -Filter makeappx.exe | Where-Object FullName -match '\\x64\\' |
-              Select-Object -First 1 -ExpandProperty FullName
+            $dir = Join-Path $env:RUNNER_TEMP "$id.$ver"
+            if (-not (Test-Path $dir)) {
+              Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$id/$ver/$id.$ver.nupkg" -OutFile "$dir.zip"
+              Expand-Archive "$dir.zip" $dir -Force
+            }
+            "$id $ver" | Write-Host
+            $dir
           }
-          if (-not $makeappx) { throw 'makeappx.exe not found' }
-          "makeappx: $makeappx"
+          $sdk = Get-NuGetPackage 'microsoft.windows.sdk.buildtools'
+          $makeappx = Get-ChildItem $sdk -Recurse -Filter makeappx.exe | Where-Object FullName -match '\\x64\\' | Select-Object -First 1 -ExpandProperty FullName
+          $signtool = Get-ChildItem $sdk -Recurse -Filter signtool.exe | Where-Object FullName -match '\\x64\\' | Select-Object -First 1 -ExpandProperty FullName
+          $client = Get-NuGetPackage 'microsoft.artifactsigning.client'
+          $dlib = Get-ChildItem $client -Recurse -Filter Azure.CodeSigning.Dlib.dll | Where-Object FullName -match '\\x64\\' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $makeappx -or -not $signtool -or -not $dlib) { throw "Missing tool: makeappx=$makeappx signtool=$signtool dlib=$dlib" }
 
           & $makeappx pack /d $pkg /p dist/NamedShortcut.msix /nv /o
           if ($LASTEXITCODE -ne 0) { throw 'makeappx failed' }
 
-          sign code trusted-signing dist/NamedShortcut.msix `
-            --trusted-signing-endpoint $env:SIGN_ENDPOINT `
-            --trusted-signing-account $env:SIGN_ACCOUNT `
-            --trusted-signing-certificate-profile $env:SIGN_PROFILE
-          if ($LASTEXITCODE -ne 0) { throw 'sign failed: NamedShortcut.msix' }
+          # Sign in through the Azure CLI session that azure/login opened.
+          $metadata = Join-Path $env:RUNNER_TEMP 'artifact-signing.json'
+          @{
+            Endpoint = $env:SIGN_ENDPOINT
+            CodeSigningAccountName = $env:SIGN_ACCOUNT
+            CertificateProfileName = $env:SIGN_PROFILE
+            ExcludeCredentials = @('ManagedIdentityCredential','WorkloadIdentityCredential',
+              'SharedTokenCacheCredential','VisualStudioCredential','VisualStudioCodeCredential',
+              'AzurePowerShellCredential','AzureDeveloperCliCredential','InteractiveBrowserCredential')
+          } | ConvertTo-Json | Out-File $metadata -Encoding utf8
+          & $signtool sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $dlib /dmdf $metadata dist/NamedShortcut.msix
+          if ($LASTEXITCODE -ne 0) { throw 'signtool failed: NamedShortcut.msix' }
           $sig = Get-AuthenticodeSignature dist/NamedShortcut.msix
           "Signature of NamedShortcut.msix: $($sig.Status) - $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne 'Valid') { throw "The signature of NamedShortcut.msix is not valid: $($sig.StatusMessage)" }
