@@ -25,6 +25,7 @@ Named Shortcut adds **Create desktop shortcut** to the right-click menu for ever
 
 ## Rules
 - The msix Publisher must equal the signing certificate's subject exactly; the workflow sets it from the signed exe.
+- Never sign again what is already signed (owner, 2026-12-30; every signature counts toward the monthly allowance all his apps share). While `src/menu/` is unchanged, a release keeps the signed `NamedShortcutMenu.dll` of the latest release, and it stops before signing when that copy is not usable. `resign_menu` signs it again on purpose, for example for a newer compiler.
 - The menu runs the program from the folder it was added from: keep that message in the setup window and README.
 - Docs-only changes don't bump the version or publish anything.
 

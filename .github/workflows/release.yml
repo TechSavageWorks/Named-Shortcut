@@ -17,6 +17,10 @@ on:
         description: 'Version to publish, e.g. 1.0.0 (empty = build and sign only)'
         required: false
         default: ''
+      resign_menu:
+        description: 'Sign the menu handler again even when it did not change'
+        type: boolean
+        default: false
 
 concurrency:
   group: release
@@ -29,6 +33,7 @@ env:
   SIGN_ACCOUNT: networktoolkit-signing
   SIGN_PROFILE: jpaull-codesign
   SIGN_TOOL_VERSION: '0.9.1-beta.25278.1'
+  SIGNER: 'CN=James Paull, O=James Paull, L=New Bedford, S=ma, C=US'
   PROJECT: src/NamedShortcut.csproj
   EXE: NamedShortcut.exe
 
@@ -131,10 +136,43 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign the program and the menu handler
+      - name: Keep the signed menu handler of the latest release when its source did not change
+        # What is already signed is never signed again (AGENTS.md). Stops here, before
+        # anything is signed, when the published handler should be usable but is not.
+        id: menu
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESIGN: ${{ inputs.resign_menu }}
+        run: |
+          function Stop-OnError($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed" } }
+          if ($env:RESIGN -eq 'true') { 'Signing the menu handler again, as asked.'; exit 0 }
+          $repo = '${{ github.repository }}'
+          $tag = gh api "repos/$repo/releases?per_page=100" --jq '[.[] | select(.draft or .prerelease | not)][0].tag_name // ""'
+          Stop-OnError 'Reading the releases'
+          if (-not $tag) { 'Nothing is published yet.'; exit 0 }
+          git fetch -q --depth=1 origin "+refs/tags/${tag}:refs/tags/$tag"
+          Stop-OnError "Fetching $tag"
+          git diff --quiet --ignore-cr-at-eol "refs/tags/$tag" -- src/menu
+          if ($LASTEXITCODE -eq 1) { "The menu handler changed since $tag, so it needs a signature."; $global:LASTEXITCODE = 0; exit 0 }
+          Stop-OnError "Comparing with $tag"
+          $dir = Join-Path $env:RUNNER_TEMP 'signed-menu'
+          gh release download $tag --repo $repo --pattern NamedShortcutMenu.dll --dir $dir --clobber
+          Stop-OnError "Downloading the menu handler of $tag"
+          $sig = Get-AuthenticodeSignature "$dir/NamedShortcutMenu.dll"
+          if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -ne $env:SIGNER) {
+            throw "Nothing was signed. The menu handler did not change since $tag, but the signed one there is not usable: $($sig.Status) - $($sig.SignerCertificate.Subject). Find out why, or run again with resign_menu."
+          }
+          Copy-Item "$dir/NamedShortcutMenu.dll" dist/ -Force
+          "The signed menu handler of $tag is reused."
+          'reused=true' | Out-File $env:GITHUB_OUTPUT -Append
+
+      - name: Sign the program and, if it changed, the menu handler
         shell: pwsh
         run: |
-          foreach ($f in @("dist/$env:EXE", "dist/NamedShortcutMenu.dll")) {
+          $files = @("dist/$env:EXE")
+          if ('${{ steps.menu.outputs.reused }}' -ne 'true') { $files += 'dist/NamedShortcutMenu.dll' }
+          foreach ($f in $files) {
             sign code trusted-signing $f `
               --trusted-signing-endpoint $env:SIGN_ENDPOINT `
               --trusted-signing-account $env:SIGN_ACCOUNT `
